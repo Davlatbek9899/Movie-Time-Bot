@@ -1,7 +1,11 @@
 import asyncio
+import html
+import logging
 import os
+import re
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message, CallbackQuery
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
@@ -54,6 +58,7 @@ class AddMovie(StatesGroup):
     poster = State()
     upload_parts = State()
     upload_subtitles = State()
+    subtitle_language = State()
 
 
 class AddSerial(StatesGroup):
@@ -107,6 +112,17 @@ async def start_handler(message: Message):
     if not is_admin(message.from_user.id):
         return
     await message.answer("👋 Salom, Admin!\n\nMovie Time Admin Botga xush kelibsiz.", reply_markup=main_menu())
+
+
+# Bekor qilish handleri holatli handlerlardan OLDIN ro'yxatdan o'tishi shart.
+# Aks holda matn kutayotgan holatda ("Serial nomini kiriting" va h.k.)
+# "❌ Bekor qilish" matni nom/yil sifatida qabul qilinib ketadi.
+@dp.message(F.text == "❌ Bekor qilish")
+async def cancel_handler(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer("❌ Operatsiya bekor qilindi.", reply_markup=main_menu())
 
 
 @dp.message(F.text == "📋 Seriallar ro'yxati")
@@ -800,21 +816,19 @@ async def movie_info_handler(callback: CallbackQuery):
 PAGE_SIZE = 15
 
 
-@dp.message(F.text == "❌ Bekor qilish")
-async def cancel_handler(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    await state.clear()
-    await message.answer("❌ Operatsiya bekor qilindi.", reply_markup=main_menu())
-
-
 @dp.message(F.text == "✅ Tayyor")
 async def tayyor_handler(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     current_state = await state.get_state()
     if current_state == AddMovie.upload_subtitles.state:
+        data = await state.get_data()
+        if not data.get("uploaded_subtitles"):
+            await message.answer("❌ Kamida bitta subtitr faylini yuboring.")
+            return
         await finish_upload(message, state)
+    elif current_state == AddMovie.subtitle_language.state:
+        await message.answer("🌍 Avval oxirgi subtitr tilini tanlang.")
     elif current_state == AddSerial.upload_episode_subtitle.state:
         await finish_episode_upload(message, state)
 
@@ -829,7 +843,527 @@ async def add_movie_start(message: Message, state: FSMContext):
     await state.set_state(AddMovie.has_parts)
 
 
+# ─── KINO QO'SHISH OQIMI ──────────────────────────────────
+
+log = logging.getLogger(__name__)
+
+TELEGRAM_CAPTION_LIMIT = 1000  # Telegram chegarasi 1024, ozgina zaxira bilan
+
+MOVIE_LANGS = {
+    "uz": "O'zbek tilida",
+    "ru": "Rus tilida",
+    "en": "English",
+}
+
+
+def movie_lang_kb(prefix: str):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🇺🇿 O'zbek tilida", callback_data=f"{prefix}_uz")],
+        [InlineKeyboardButton(text="🇷🇺 Rus tilida", callback_data=f"{prefix}_ru")],
+        [InlineKeyboardButton(text="🇬🇧 English", callback_data=f"{prefix}_en")],
+    ])
+
+
+def movie_quality_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🖥 FullHD", callback_data="mquality_FullHD")],
+        [InlineKeyboardButton(text="📺 HD", callback_data="mquality_HD")],
+        [InlineKeyboardButton(text="🎬 4K", callback_data="mquality_4K")],
+    ])
+
+
+def tayyor_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="✅ Tayyor")]],
+        resize_keyboard=True
+    )
+
+
+def lang_pack(language: str) -> dict:
+    """Post matnlari tilga qarab (DB kanal va asosiy kanal uchun)."""
+    lang = (language or "").strip().lower()
+    if "english" in lang:
+        return {
+            "film": "Movie", "lang": "Language", "lang_main": "Language", "lang_val": "English",
+            "parts": "Parts", "no": "No", "enjoy": "🔥 Enjoy the movie!",
+            "slogan": "High-quality movies", "year": "Year",
+            "sub": "Subtitle", "sub_yes": "Yes", "sub_no": "No",
+            "duration": "Duration", "size": "Size", "quality": "Quality",
+            "genre": "Genre", "about": "About the movie",
+        }
+    if "рус" in lang or "rus" in lang:
+        return {
+            "film": "Фильм", "lang": "Язык", "lang_main": "Язык", "lang_val": "Русский язык",
+            "parts": "Части", "no": "Нет", "enjoy": "🔥 Приятного просмотра!",
+            "slogan": "Качественное кино", "year": "Год",
+            "sub": "Субтитры", "sub_yes": "Да", "sub_no": "Нет",
+            "duration": "Длительность", "size": "Размер", "quality": "Качество",
+            "genre": "Жанр", "about": "О фильме",
+        }
+    return {
+        "film": "Kino", "lang": "Til", "lang_main": "Tili", "lang_val": language,
+        "parts": "Qismlar", "no": "Yo'q", "enjoy": "🔥 Filmdan zavqlaning!",
+        "slogan": "Sifatli kinolar maskani", "year": "Yili",
+        "sub": "Subtitr", "sub_yes": "Bor", "sub_no": "Yo'q",
+        "duration": "Davomiyligi", "size": "Hajmi", "quality": "Sifati",
+        "genre": "Janr", "about": "Kino haqida",
+    }
+
+
+def movie_db_caption(data: dict, part_number: int, parts_count: int) -> str:
+    """DB kanaldagi video posti: sarlavha, til, qismlar, (1-qismda) shior, (oxirgisida) tilak."""
+    p = lang_pack(data["language"])
+    has_parts = data.get("has_parts", False)
+    parts_val = f"{part_number}/{parts_count}" if has_parts else p["no"]
+    lines = [
+        f"🎬 {p['film']}: {data['title']}",
+        f"🌍 {p['lang']}: {p['lang_val']}",
+        f"📦 {p['parts']}: {parts_val}",
+        "",
+    ]
+    if part_number == 1 and data.get("tagline"):
+        lines += [data["tagline"], ""]
+    if has_parts and part_number == parts_count:
+        lines += [p["enjoy"], ""]
+    lines.append(f"@{USER_BOT_USERNAME} — {p['slogan']}")
+    return "\n".join(lines)
+
+
+def movie_main_caption(data: dict) -> str:
+    """Asosiy kanaldagi poster posti. Telegram caption chegarasiga sig'masa tavsif qisqartiriladi."""
+    p = lang_pack(data["language"])
+    subtitle = p["sub_yes"] if data.get("has_subtitle") else p["sub_no"]
+    genres = " ".join(f"#{g}" for g in data["genres"])
+    head = (
+        "───────────────\n"
+        f"🎬 {p['film']}: {data['title']}\n"
+        f"🗓 {p['year']}: {data['year']}\n"
+        f"🌍 {p['lang_main']}: {p['lang_val']}\n"
+        f"📝 {p['sub']}: {subtitle}\n"
+        f"⭐️ IMDb: {data['imdb']}\n"
+        f"⏱ {p['duration']}: {data['duration']}\n"
+        f"📦 {p['size']}: {data['size_gb']}\n"
+        f"🖥 {p['quality']}: {data['quality']}\n"
+        f"🎭 {p['genre']}: {genres}\n"
+        "───────────────\n\n"
+    )
+    about = f"📖 {p['about']}:\n"
+    tail = f"\n\n{data['tagline']}"
+    budget = TELEGRAM_CAPTION_LIMIT - len(head) - len(about) - len(tail)
+    if budget < 20:
+        return (head + tail.lstrip("\n"))[:TELEGRAM_CAPTION_LIMIT]
+    desc = data["description"]
+    if len(desc) > budget:
+        desc = desc[:budget - 1].rstrip() + "…"
+    return head + about + desc + tail
+
+
+def parse_duration(text: str):
+    """'2:07' -> '2 soat 7 daqiqa', '127' -> '2 soat 7 daqiqa', boshqa matn o'zgarishsiz."""
+    text = text.strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{1,2})", text)
+    if m:
+        hours, minutes = int(m.group(1)), int(m.group(2))
+    elif re.fullmatch(r"\d{1,3}", text):
+        hours, minutes = divmod(int(text), 60)
+    else:
+        return text if 0 < len(text) <= 40 else None
+    if minutes >= 60 or (hours == 0 and minutes == 0):
+        return None
+    if hours == 0:
+        return f"{minutes} daqiqa"
+    if minutes == 0:
+        return f"{hours} soat"
+    return f"{hours} soat {minutes} daqiqa"
+
+
+def parse_size_gb(text: str):
+    """'4.3', '4,3', '4.3 gb' -> '4.3 GB'. Noto'g'ri qiymat uchun None."""
+    m = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*(?:gb|гб)?\s*", text, flags=re.IGNORECASE)
+    if not m:
+        return None
+    value = float(m.group(1).replace(",", "."))
+    if not 0 < value < 100:
+        return None
+    return f"{value:g} GB"
+
+
+def parse_imdb(text: str):
+    """'6.7' -> '6.7/10', '6.7/10' o'zgarishsiz."""
+    text = text.strip()
+    if re.fullmatch(r"\d(?:\.\d)?|10", text):
+        return f"{text}/10"
+    if re.fullmatch(r"\d(?:\.\d)?/10", text):
+        return text
+    return None
+
+
+def parse_genres(text: str) -> list:
+    """'#Drama #Science Fiction' yoki 'Drama, Science Fiction' -> ['Drama', 'Science_Fiction'].
+
+    Hashtag bo'lsa '#' bo'yicha, bo'lmasa vergul/nuqtali vergul/yangi qator bo'yicha,
+    ular ham bo'lmasa bo'sh joy bo'yicha ajratiladi. Ichidagi bo'sh joy '_' bo'ladi.
+    """
+    if "#" in text:
+        chunks = text.split("#")
+    elif re.search(r"[,;\n]", text):
+        chunks = re.split(r"[,;\n]", text)
+    else:
+        chunks = text.split()
+    result = []
+    for chunk in chunks:
+        name = re.sub(r"\s+", "_", chunk.strip(" \t,;"))
+        if name and name not in result:
+            result.append(name)
+    return result
+
+
+async def safe_delete(message):
+    """Eski xabarni o'chirib bo'lmasa (48 soatdan oshgan va h.k.) oqim to'xtab qolmasin."""
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        pass
+
+
+@dp.callback_query(AddMovie.has_parts, F.data.in_({"yes", "no"}))
+async def movie_has_parts_handler(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    has_parts = callback.data == "yes"
+    await state.update_data(has_parts=has_parts, parts_count=1)
+    await safe_delete(callback.message)
+    if has_parts:
+        await callback.message.answer("🔢 Nechta qismga bo'lingan? (2 yoki 3)")
+        await state.set_state(AddMovie.parts_count)
+    else:
+        await callback.message.answer("📝 Subtitr bormi?", reply_markup=yes_no_kb())
+        await state.set_state(AddMovie.has_subtitle)
+
+
+@dp.message(AddMovie.parts_count, F.text)
+async def movie_parts_count_handler(message: Message, state: FSMContext):
+    try:
+        count = int(message.text.strip())
+        if not 2 <= count <= 10:
+            raise ValueError
+    except ValueError:
+        await message.answer("❌ 2 dan 10 gacha raqam kiriting.")
+        return
+    await state.update_data(parts_count=count)
+    await message.answer("📝 Subtitr bormi?", reply_markup=yes_no_kb())
+    await state.set_state(AddMovie.has_subtitle)
+
+
+@dp.callback_query(AddMovie.has_subtitle, F.data.in_({"yes", "no"}))
+async def movie_has_subtitle_handler(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await state.update_data(has_subtitle=callback.data == "yes", uploaded_subtitles=[])
+    await safe_delete(callback.message)
+    await callback.message.answer("🌍 Kino tilini tanlang:", reply_markup=movie_lang_kb("mlang"))
+    await state.set_state(AddMovie.language)
+
+
+@dp.callback_query(AddMovie.language, F.data.in_({f"mlang_{k}" for k in MOVIE_LANGS}))
+async def movie_language_handler(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await state.update_data(language=MOVIE_LANGS[callback.data.split("_")[1]])
+    await safe_delete(callback.message)
+    await callback.message.answer("🎬 Kino nomini kiriting:")
+    await state.set_state(AddMovie.title)
+
+
+@dp.message(AddMovie.title, F.text)
+async def movie_title_handler(message: Message, state: FSMContext):
+    title = message.text.strip()
+    if not title or len(title) > 150:
+        await message.answer("❌ Nom bo'sh bo'lmasligi va 150 belgidan oshmasligi kerak.")
+        return
+    await state.update_data(title=title)
+    await message.answer("🗓 Kino yilini kiriting:\n(Masalan: 2022)")
+    await state.set_state(AddMovie.year)
+
+
+@dp.message(AddMovie.year, F.text)
+async def movie_year_handler(message: Message, state: FSMContext):
+    try:
+        year = int(message.text.strip())
+        if not 1888 <= year <= 2100:
+            raise ValueError
+    except ValueError:
+        await message.answer("❌ Yilni to'g'ri kiriting. Masalan: 2022")
+        return
+    await state.update_data(year=year)
+    await message.answer("⭐️ IMDb reytingini kiriting:\n(Masalan: 6.7 yoki 6.7/10)")
+    await state.set_state(AddMovie.imdb)
+
+
+@dp.message(AddMovie.imdb, F.text)
+async def movie_imdb_handler(message: Message, state: FSMContext):
+    imdb = parse_imdb(message.text)
+    if imdb is None:
+        await message.answer("❌ Reytingni to'g'ri kiriting. Masalan: 6.7 yoki 6.7/10")
+        return
+    await state.update_data(imdb=imdb)
+    await message.answer("⏱ Davomiyligini kiriting:\n(Masalan: 2 soat 7 daqiqa, 2:07 yoki 127)")
+    await state.set_state(AddMovie.duration)
+
+
+@dp.message(AddMovie.duration, F.text)
+async def movie_duration_handler(message: Message, state: FSMContext):
+    duration = parse_duration(message.text)
+    if duration is None:
+        await message.answer("❌ Davomiylikni to'g'ri kiriting. Masalan: 2 soat 7 daqiqa, 2:07 yoki 127")
+        return
+    await state.update_data(duration=duration)
+    await message.answer("📦 Hajmini GB da kiriting:\n(Masalan: 4.3)")
+    await state.set_state(AddMovie.size_gb)
+
+
+@dp.message(AddMovie.size_gb, F.text)
+async def movie_size_handler(message: Message, state: FSMContext):
+    size = parse_size_gb(message.text)
+    if size is None:
+        await message.answer("❌ Hajmni raqam bilan kiriting. Masalan: 4.3")
+        return
+    await state.update_data(size_gb=size)
+    await message.answer("🖥 Sifatini tanlang:", reply_markup=movie_quality_kb())
+    await state.set_state(AddMovie.quality)
+
+
+@dp.callback_query(AddMovie.quality, F.data.startswith("mquality_"))
+async def movie_quality_handler(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await state.update_data(quality=callback.data.replace("mquality_", "", 1))
+    await safe_delete(callback.message)
+    await callback.message.answer("🎭 Janrlarni kiriting:\n(Masalan: #Drama #Triller yoki Drama, Triller)")
+    await state.set_state(AddMovie.genres)
+
+
+@dp.message(AddMovie.genres, F.text)
+async def movie_genres_handler(message: Message, state: FSMContext):
+    genres = parse_genres(message.text)
+    if not genres or len(genres) > 8:
+        await message.answer("❌ 1 tadan 8 tagacha janr kiriting. Masalan: #Drama #Triller")
+        return
+    await state.update_data(genres=genres)
+    await message.answer("📖 Kino haqida qisqacha yozing:")
+    await state.set_state(AddMovie.description)
+
+
+@dp.message(AddMovie.description, F.text)
+async def movie_description_handler(message: Message, state: FSMContext):
+    description = message.text.strip()
+    if not description or len(description) > 3000:
+        await message.answer("❌ Tavsif bo'sh bo'lmasligi va 3000 belgidan oshmasligi kerak.")
+        return
+    await state.update_data(description=description)
+    await message.answer("🔥 Kinoga mos chiroyli gap kiriting:")
+    await state.set_state(AddMovie.tagline)
+
+
+@dp.message(AddMovie.tagline, F.text)
+async def movie_tagline_handler(message: Message, state: FSMContext):
+    tagline = message.text.strip()
+    if not tagline or len(tagline) > 250:
+        await message.answer("❌ Gap bo'sh bo'lmasligi va 250 belgidan oshmasligi kerak.")
+        return
+    await state.update_data(tagline=tagline)
+    await message.answer("🖼 Kino posterini (rasmini) yuboring:")
+    await state.set_state(AddMovie.poster)
+
+
+@dp.message(AddMovie.poster, F.photo)
+async def movie_poster_handler(message: Message, state: FSMContext):
+    await state.update_data(
+        poster_file_id=message.photo[-1].file_id,
+        uploaded_parts=[], current_part=1,
+    )
+    data = await state.get_data()
+    if data.get("has_parts"):
+        await message.answer(f"🎬 Kinoning 1-qismini (video) yuboring: (1/{data['parts_count']})")
+    else:
+        await message.answer("🎬 Kinoni (video) yuboring:")
+    await state.set_state(AddMovie.upload_parts)
+
+
+@dp.message(AddMovie.poster)
+async def movie_poster_invalid_handler(message: Message):
+    await message.answer("❌ Poster rasm ko'rinishida bo'lishi kerak. Rasmni yuboring.")
+
+
+@dp.message(AddMovie.upload_parts, F.video)
+async def movie_upload_part_handler(message: Message, state: FSMContext):
+    data = await state.get_data()
+    current_part = data.get("current_part", 1)
+    parts_count = data.get("parts_count", 1) if data.get("has_parts") else 1
+    if current_part > parts_count:
+        return  # kutilmagan qo'shimcha video, e'tiborsiz qoldiramiz
+
+    try:
+        sent = await bot.send_video(
+            chat_id=DB_CHANNEL_ID,
+            video=message.video.file_id,
+            caption=movie_db_caption(data, current_part, parts_count),
+        )
+    except TelegramAPIError as e:
+        log.exception("DB kanalga video yuborib bo'lmadi")
+        await message.answer(f"❌ DB kanalga yuborib bo'lmadi: {e}\n\nVideoni qayta yuboring.")
+        return
+    uploaded = data.get("uploaded_parts", [])
+    uploaded.append({
+        "part_number": current_part,
+        "file_id": message.video.file_id,
+        "message_id": sent.message_id,
+    })
+
+    if current_part < parts_count:
+        await state.update_data(uploaded_parts=uploaded, current_part=current_part + 1)
+        await message.answer(
+            f"✅ {current_part}-qism yuklandi!\n\n"
+            f"{current_part + 1}-qismni yuboring: ({current_part + 1}/{parts_count})"
+        )
+        return
+
+    await state.update_data(uploaded_parts=uploaded, current_part=current_part + 1)
+    if data.get("has_subtitle"):
+        await message.answer(
+            "✅ Video yuklandi!\n\n"
+            "📝 Subtitr faylini yuboring.\n"
+            "Bir nechta bo'lsa, birin-ketin yuboring, oxirida ✅ Tayyor bosing.",
+            reply_markup=tayyor_kb(),
+        )
+        await state.set_state(AddMovie.upload_subtitles)
+    else:
+        await finish_upload(message, state)
+
+
+@dp.message(AddMovie.upload_parts)
+async def movie_upload_part_invalid_handler(message: Message):
+    await message.answer("❌ Video yuboring (fayl emas, video ko'rinishida).")
+
+
+@dp.message(AddMovie.upload_subtitles, F.document)
+async def movie_upload_subtitle_handler(message: Message, state: FSMContext):
+    try:
+        sent = await bot.copy_message(
+            chat_id=DB_CHANNEL_ID,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+        )
+    except TelegramAPIError as e:
+        log.exception("DB kanalga subtitr yuborib bo'lmadi")
+        await message.answer(f"❌ DB kanalga yuborib bo'lmadi: {e}\n\nSubtitrni qayta yuboring.")
+        return
+    await state.update_data(pending_subtitle_message_id=sent.message_id)
+    await message.answer(
+        "🌍 Bu subtitr qaysi tilda?",
+        reply_markup=movie_lang_kb("msub"),
+    )
+    await state.set_state(AddMovie.subtitle_language)
+
+
+@dp.message(AddMovie.upload_subtitles)
+async def movie_upload_subtitle_invalid_handler(message: Message):
+    await message.answer("❌ Subtitr faylini yuboring (fayl ko'rinishida) yoki ✅ Tayyor bosing.")
+
+
+@dp.callback_query(AddMovie.subtitle_language, F.data.in_({f"msub_{k}" for k in MOVIE_LANGS}))
+async def movie_subtitle_language_handler(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    data = await state.get_data()
+    subtitles = data.get("uploaded_subtitles", [])
+    subtitles.append({
+        "message_id": data["pending_subtitle_message_id"],
+        "language": MOVIE_LANGS[callback.data.split("_")[1]],
+    })
+    await state.update_data(uploaded_subtitles=subtitles, pending_subtitle_message_id=None)
+    await safe_delete(callback.message)
+    await callback.message.answer(
+        f"✅ {len(subtitles)}-subtitr yuklandi!\n\nKeyingi subtitrni yuboring yoki ✅ Tayyor bosing.",
+        reply_markup=tayyor_kb(),
+    )
+    await state.set_state(AddMovie.upload_subtitles)
+
+
+async def finish_upload(message: Message, state: FSMContext):
+    """Kinoni bazaga yozadi va asosiy kanalga joylaydi.
+
+    Tartib: avval baza (movie_id kerak), keyin asosiy kanal posti. Kanalga joylash
+    xato bersa ham kino bazada qoladi va admin xabardor qilinadi.
+    """
+    data = await state.get_data()
+    await message.answer("⏳ Kino joylanmoqda...", reply_markup=main_menu())
+    stage = "bazaga yozish"
+    movie_id = None
+    try:
+        movie_id = await add_movie({
+            "title": data["title"],
+            "year": data["year"],
+            "language": data["language"],
+            "imdb": data["imdb"],
+            "duration": data["duration"],
+            "size_gb": data["size_gb"],
+            "quality": data["quality"],
+            "genres": data["genres"],
+            "description": data["description"],
+            "tagline": data["tagline"],
+            "poster_file_id": data["poster_file_id"],
+            "main_channel_message_id": None,
+            "has_parts": data.get("has_parts", False),
+        })
+        for part in data.get("uploaded_parts", []):
+            await add_movie_part(movie_id, part["part_number"], part["file_id"], part["message_id"])
+        for sub in data.get("uploaded_subtitles", []):
+            await add_subtitle(movie_id, sub["language"], sub["message_id"])
+
+        stage = "asosiy kanalga joylash"
+        watch_button = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="Kinoni ko'rish 👀",
+                url=f"https://t.me/{USER_BOT_USERNAME}?start=movie_{movie_id}",
+            )
+        ]])
+        main_msg = await bot.send_photo(
+            chat_id=MAIN_CHANNEL_ID,
+            photo=data["poster_file_id"],
+            caption=movie_main_caption(data),
+            reply_markup=watch_button,
+        )
+        await update_movie_main_message(movie_id, main_msg.message_id)
+    except Exception:
+        log.exception("Kinoni joylashda xatolik (bosqich: %s, movie_id=%s)", stage, movie_id)
+        text = f"❌ Xatolik: {stage} bosqichida muammo chiqdi."
+        if movie_id is not None:
+            text += (
+                f"\n\nKino bazaga yozilgan (ID: {movie_id}), lekin to'liq joylanmadi. "
+                "Server logini ko'ring (journalctl -u movietime-admin)."
+            )
+        await message.answer(text, reply_markup=main_menu())
+        await state.clear()
+        return
+
+    await message.answer(
+        f"✅ Muvaffaqiyatli joylandi!\n\n"
+        f"🎬 <b>{html.escape(data['title'])}</b> ({data['year']})\n"
+        f"🆔 ID: {movie_id}",
+        parse_mode="HTML",
+        reply_markup=main_menu(),
+    )
+    await state.clear()
+
+
+# Eng oxirida: hech bir handlerga mos kelmagan tugma bosilsa (masalan bot qayta
+# ishga tushgach holat yo'qolgan bo'lsa), Telegram'da tugma abadiy aylanib turmasin.
+@dp.callback_query()
+async def stale_callback_handler(callback: CallbackQuery):
+    await callback.answer(
+        "⚠️ Bu tugma eskirgan. Jarayonni boshidan boshlang.",
+        show_alert=True,
+    )
+
+
 async def main():
+    logging.basicConfig(level=logging.INFO)
     await init_db()
     try:
         await dp.start_polling(bot)
