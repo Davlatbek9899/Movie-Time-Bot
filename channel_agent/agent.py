@@ -9,9 +9,10 @@ from zoneinfo import ZoneInfo
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import (CallbackQuery, ChatMemberUpdated, InlineKeyboardButton,
-                           InlineKeyboardMarkup, InputPollOption, Message, Poll)
+                           InlineKeyboardMarkup, InputMediaPhoto, InputPollOption,
+                           Message, Poll)
 
-from . import content
+from . import content, media
 from .db import DB
 
 TZ = ZoneInfo("Asia/Tashkent")
@@ -28,11 +29,32 @@ def preview(item):
     return f"📊 {item['type'].upper()}\n\n{item['question']}\n" + "\n".join(lines) + extra
 
 
+async def send_item(bot, chat, item):
+    """Same rendering for the admin's preview and for the channel."""
+    if item["type"] in ("post", "trailer"):
+        return await bot.send_message(chat, item["text"])
+    if item["type"] == "frame":
+        await bot.send_photo(chat, item["photo"])
+    elif item["type"] == "versus":
+        await bot.send_media_group(chat, [InputMediaPhoto(media=u) for u in item["photos"]])
+    extra = {}
+    if item["type"] in ("quiz", "frame"):
+        extra = {"type": "quiz", "correct_option_ids": [item["correct"]],
+                 "explanation": item.get("explanation")}
+    return await bot.send_poll(chat, item["question"],
+                               [InputPollOption(text=o) for o in item["options"]], **extra)
+
+
 async def ask_approval(bot, owner, item_id, item):
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="✅ Chiqar", callback_data=f"ag_ok:{item_id}"),
         InlineKeyboardButton(text="❌ Rad et", callback_data=f"ag_no:{item_id}")]])
-    await bot.send_message(owner, preview(item), reply_markup=kb)
+    if item["type"] in ("trailer", "frame", "versus"):
+        await send_item(bot, owner, item)  # show exactly what subscribers will see
+        label = "⬆️ Shu kanalga chiqsinmi?"
+    else:
+        label = preview(item)
+    await bot.send_message(owner, label, reply_markup=kb)
 
 
 async def publish(bot, db, channel, now):
@@ -48,15 +70,7 @@ async def publish(bot, db, channel, now):
     # Claimed before sending: a crash leaves 'sending', never a double post.
     db.q("UPDATE items SET slot=? WHERE id=?", slot, row["id"])
     item = json.loads(row["data"])
-    if item["type"] == "post":
-        msg = await bot.send_message(channel, item["text"])
-    else:
-        extra = {}
-        if item["type"] == "quiz":
-            extra = {"type": "quiz", "correct_option_ids": [item["correct"]],
-                     "explanation": item.get("explanation")}
-        msg = await bot.send_poll(channel, item["question"],
-                                  [InputPollOption(text=o) for o in item["options"]], **extra)
+    msg = await send_item(bot, channel, item)
     poll_id = msg.poll.id if getattr(msg, "poll", None) else None
     db.q("UPDATE items SET status='published', message_id=?, poll_id=? WHERE id=?",
          msg.message_id, poll_id, row["id"])
@@ -103,6 +117,32 @@ def build_router(db, admins, channel):
                 await ask_approval(m.bot, m.chat.id, item_id, item)
                 sent += 1
         await m.answer(f"{sent} ta yangi qoralama.")
+
+    @r.message(Command("media"), mine)
+    async def media_drafts(m: Message):
+        if not os.getenv("TMDB_TOKEN"):
+            await m.answer("Serverdagi .env faylida TMDB_TOKEN yo'q.")
+            return
+        await m.answer("Qidiryapman...")
+        used = {x[0] for x in db.q("SELECT fingerprint FROM items")}
+        try:
+            items = await media.generate(used)
+        except Exception as e:
+            log.error("TMDB failed: %s", type(e).__name__)
+            await m.answer("TMDB javob bermadi, keyinroq urinib ko'ring.")
+            return
+        sent = 0
+        for item in items:
+            item_id = db.add(item)
+            if not item_id:
+                continue
+            try:
+                await ask_approval(m.bot, m.chat.id, item_id, item)
+                sent += 1
+            except Exception:
+                log.exception("preview failed")
+                db.set_status(item_id, "rejected", "draft")
+        await m.answer(f"{sent} ta media qoralama.")
 
     @r.callback_query(F.data.regexp(r"^ag_(ok|no):\d+$"), mine)
     async def decide(c: CallbackQuery):

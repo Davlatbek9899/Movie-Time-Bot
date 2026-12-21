@@ -23,7 +23,7 @@ class DB:
 
     def add(self, item):
         """Returns the new id, or None for a duplicate."""
-        key = " ".join((item.get("question") or item["text"]).lower().split())
+        key = item.get("key") or " ".join((item.get("question") or item["text"]).lower().split())
         cur = self.q("INSERT OR IGNORE INTO items(data, fingerprint) VALUES(?,?)",
                      json.dumps(item, ensure_ascii=False), key)
         return cur.lastrowid if cur.rowcount else None
