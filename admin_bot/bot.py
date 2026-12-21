@@ -27,6 +27,7 @@ from database import (
     increment_serial_views
 )
 import database
+import channel_agent
 
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.env'))
 
@@ -1354,7 +1355,8 @@ async def finish_upload(message: Message, state: FSMContext):
 
 # Eng oxirida: hech bir handlerga mos kelmagan tugma bosilsa (masalan bot qayta
 # ishga tushgach holat yo'qolgan bo'lsa), Telegram'da tugma abadiy aylanib turmasin.
-@dp.callback_query()
+# ag_ bilan boshlanadigan tugmalar kanal agentiga tegishli (channel_agent/)
+@dp.callback_query(~F.data.startswith("ag_"))
 async def stale_callback_handler(callback: CallbackQuery):
     await callback.answer(
         "⚠️ Bu tugma eskirgan. Jarayonni boshidan boshlang.",
@@ -1365,9 +1367,11 @@ async def stale_callback_handler(callback: CallbackQuery):
 async def main():
     logging.basicConfig(level=logging.INFO)
     await init_db()
+    agent_task = channel_agent.setup(dp, bot, ADMIN_IDS, MAIN_CHANNEL_ID)
     try:
         await dp.start_polling(bot)
     finally:
+        agent_task.cancel()
         await close_db()
         await bot.session.close()
 

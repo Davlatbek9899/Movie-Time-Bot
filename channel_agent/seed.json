@@ -1,0 +1,8 @@
+[
+ {"type":"poll","question":"Titanikda eshik ustida Jekka joy bormidi?","options":["Ha, bemalol","Yo'q, cho'kib ketardi","Roza joy bermadi"]},
+ {"type":"quiz","question":"🦁👑 Qaysi film?","options":["Madagaskar","Sher qirol","Jumanji"],"correct":1},
+ {"type":"poll","question":"Kino ko'rishda eng yomoni?","options":["Spoyler","Telefon titrashi","Yomon dublyaj","Ochiq qolgan final"]},
+ {"type":"post","text":"🌽 Interstellar uchun Nolan yuzlab gektar haqiqiy makkajo'xori ektirgan. Siz bo'lsangiz kompyuterda chizib qo'ya qolarmidingiz? 😄"},
+ {"type":"post","text":"🦈 Jaws suratga olinayotganda mexanik akula tez-tez buzilgan. Shuning uchun u kam ko'rsatilgan, film esa yanada qo'rqinchli chiqqan."},
+ {"type":"post","text":"🚢 Titanic 11 ta Oskar olgan. Sizningcha, hammasiga loyiqmidi?"}
+]

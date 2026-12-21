@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 _baza/
 .env
+channel_agent/agent.db
