@@ -13,7 +13,7 @@ from aiogram.types import (CallbackQuery, ChatMemberUpdated, InlineKeyboardButto
                            InlineKeyboardMarkup, InputMediaPhoto, InputPollOption,
                            LinkPreviewOptions, Message, Poll)
 
-from . import content, media
+from . import content, media, shorts
 from .db import DB
 
 TZ = ZoneInfo("Asia/Tashkent")
@@ -59,6 +59,8 @@ async def ask_approval(bot, owner, item_id, item):
     if item["type"] in ("trailer", "frame", "versus"):
         await send_item(bot, owner, item)  # show exactly what subscribers will see
         label = "⬆️ Shu kanalga chiqsinmi?"
+        if item.get("url"):
+            label += "\n" + item["url"]  # admin can copy it; hidden in the channel
     else:
         label = preview(item)
     await bot.send_message(owner, label, reply_markup=kb)
@@ -163,6 +165,27 @@ def build_router(db, admins, channel):
             await m.answer("Bu video avval qo'shilgan.")
             return
         await ask_approval(m.bot, m.chat.id, item_id, item)
+
+    @r.message(Command("shorts"), mine)
+    async def short_drafts(m: Message):
+        if not os.getenv("YOUTUBE_API_KEY"):
+            await m.answer("Serverdagi .env faylida YOUTUBE_API_KEY yo'q.")
+            return
+        await m.answer("Qidiryapman...")
+        used = {x[0] for x in db.q("SELECT fingerprint FROM items")}
+        try:
+            items = await shorts.generate(used)
+        except Exception as e:
+            log.error("YouTube failed: %s", type(e).__name__)
+            await m.answer("YouTube javob bermadi: kalit yoki kunlik limitni tekshiring.")
+            return
+        sent = 0
+        for item in items:
+            item_id = db.add(item)
+            if item_id:
+                await ask_approval(m.bot, m.chat.id, item_id, item)
+                sent += 1
+        await m.answer(f"{sent} ta short qoralama.")
 
     @r.callback_query(F.data.regexp(r"^ag_(ok|no):\d+$"), mine)
     async def decide(c: CallbackQuery):
