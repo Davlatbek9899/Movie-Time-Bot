@@ -8,6 +8,7 @@ import aiohttp
 API = "https://api.themoviedb.org/3"
 IMG = "https://image.tmdb.org/t/p/w780"
 NONE = "Xech biri ❌"
+MIN_VOTES = 5000  # only widely seen movies
 
 
 async def _get(session, path, **params):
@@ -26,7 +27,7 @@ def _name(m):
 
 def usable(movies):
     return [m for m in movies if not m.get("adult") and m.get("poster_path")
-            and _year(m) and m.get("vote_count", 0) >= 500]
+            and _year(m) and m.get("vote_count", 0) >= MIN_VOTES]
 
 
 async def trailer(s, pool, used):
@@ -77,11 +78,24 @@ async def generate(used):
     headers = {"Authorization": "Bearer " + os.environ["TMDB_TOKEN"]}
     async with aiohttp.ClientSession(headers=headers,
                                      timeout=aiohttp.ClientTimeout(total=30)) as s:
+        # the most voted movies of all time, plus the most voted recent ones
+        queries = [{"page": p} for p in random.sample(range(1, 11), 3)]
+        queries += [{"page": p, "primary_release_date.gte": "2015-01-01"}
+                    for p in random.sample(range(1, 6), 2)]
         movies = []
-        for page in random.sample(range(1, 11), 2):
-            movies += (await _get(s, "/movie/top_rated", page=page))["results"]
-        movies += (await _get(s, "/trending/movie/week"))["results"]
+        for q in queries:
+            movies += (await _get(s, "/discover/movie", sort_by="vote_count.desc",
+                                  include_adult="false", **q))["results"]
         pool = list({m["id"]: m for m in usable(movies)}.values())
         random.shuffle(pool)
-        items = [await trailer(s, pool, used), await frame(s, pool, used), versus(pool, used)]
+        items = []
+        rest = pool
+        for build in (trailer, frame):
+            item = await build(s, rest, used)
+            if item:
+                items.append(item)
+                # a movie appears in only one draft of a batch
+                taken = int(item["key"].split(":")[1])
+                rest = [m for m in rest if m["id"] != taken]
+        items.append(versus(rest, used))
     return [i for i in items if i]
