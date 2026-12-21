@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -10,7 +11,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import (CallbackQuery, ChatMemberUpdated, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaPhoto, InputPollOption,
-                           Message, Poll)
+                           LinkPreviewOptions, Message, Poll)
 
 from . import content, media
 from .db import DB
@@ -18,6 +19,7 @@ from .db import DB
 TZ = ZoneInfo("Asia/Tashkent")
 SLOTS = (13, 20)  # at most one item per slot, so two per day
 log = logging.getLogger("agent")
+YOUTUBE = re.compile(r"https://(?:www\.|m\.)?(?:youtube\.com/(?:shorts/|watch\?v=)|youtu\.be/)[\w-]{11}\S*")
 
 
 def preview(item):
@@ -32,7 +34,12 @@ def preview(item):
 async def send_item(bot, chat, item):
     """Same rendering for the admin's preview and for the channel."""
     if item["type"] in ("post", "trailer"):
-        return await bot.send_message(chat, item["text"])
+        extra = {}
+        if item.get("url"):
+            # big playable video above the caption, no visible link
+            extra["link_preview_options"] = LinkPreviewOptions(
+                url=item["url"], prefer_large_media=True, show_above_text=True)
+        return await bot.send_message(chat, item["text"], **extra)
     if item["type"] == "frame":
         await bot.send_photo(chat, item["photo"])
     elif item["type"] == "versus":
@@ -143,6 +150,19 @@ def build_router(db, admins, channel):
                 log.exception("preview failed")
                 db.set_status(item_id, "rejected", "draft")
         await m.answer(f"{sent} ta media qoralama.")
+
+    @r.message(Command("video"), mine)
+    async def own_video(m: Message):
+        parts = (m.text or "").split(maxsplit=2)
+        if len(parts) < 3 or not YOUTUBE.fullmatch(parts[1]) or len(parts[2]) > 1000:
+            await m.answer("Format: /video <YouTube havolasi> <izoh>")
+            return
+        item = {"type": "trailer", "url": parts[1], "text": parts[2], "key": "video:" + parts[1]}
+        item_id = db.add(item)
+        if not item_id:
+            await m.answer("Bu video avval qo'shilgan.")
+            return
+        await ask_approval(m.bot, m.chat.id, item_id, item)
 
     @r.callback_query(F.data.regexp(r"^ag_(ok|no):\d+$"), mine)
     async def decide(c: CallbackQuery):

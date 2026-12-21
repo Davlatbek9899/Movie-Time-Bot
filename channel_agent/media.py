@@ -8,6 +8,9 @@ import aiohttp
 API = "https://api.themoviedb.org/3"
 IMG = "https://image.tmdb.org/t/p/w780"
 NONE = "Xech biri ❌"
+# official YouTube uploads only; the short kinds play like shorts
+KINDS = {"Trailer": "rasmiy treyler", "Teaser": "qisqa tizer", "Clip": "filmdan lavha",
+         "Behind the Scenes": "sahna ortida", "Featurette": "film haqida"}
 MIN_VOTES = 5000  # only widely seen movies
 
 
@@ -36,12 +39,14 @@ async def trailer(s, pool, used):
         if key in used:
             continue
         videos = (await _get(s, f"/movie/{m['id']}/videos"))["results"]
-        for v in videos:
-            if v.get("site") == "YouTube" and v.get("type") == "Trailer" and v.get("official"):
-                url = f"https://youtu.be/{v['key']}"
-                text = (f"🎬 {_name(m)}: rasmiy treyler\n⭐ TMDB: {m['vote_average']:.1f}/10\n"
-                        f"Ko'rganmisiz? 👇\n{url}\n\nManba: TMDB")
-                return {"type": "trailer", "key": key, "text": text}
+        found = [v for v in videos if v.get("site") == "YouTube" and v.get("official")
+                 and v.get("type") in KINDS]
+        if found:
+            v = random.choice(found)
+            text = (f"🎬 {_name(m)}: {KINDS[v['type']]}\n⭐ TMDB: {m['vote_average']:.1f}/10\n"
+                    f"Ko'rganmisiz? 👇\n\nManba: TMDB")
+            return {"type": "trailer", "key": key, "text": text,
+                    "url": f"https://youtu.be/{v['key']}"}
 
 
 async def frame(s, pool, used):
